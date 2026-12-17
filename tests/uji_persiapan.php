@@ -14,6 +14,8 @@ if (PHP_SAPI !== 'cli') {
 
 define('AKAR_UJI', dirname(__DIR__));
 define('FOLDER_SESI', sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'photoops_uji4b_sesi');
+require __DIR__ . '/tanggal_uji.php';
+require __DIR__ . '/bantu_sidik_uji.php'; // FIX-10 F-05: sidik kata sandi untuk session uji
 
 // ---------------------------------------------------------------------------------------------
 // Mode anak: satu request halaman, hasilnya dicetak sebagai JSON.
@@ -30,6 +32,7 @@ if (($argv[1] ?? '') === '--permintaan') {
         unset($_SESSION['user_id']);
     } else {
         $_SESSION['user_id'] = $r['user_id'];
+        $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
     }
     if (empty($_SESSION['csrf'])) {
         $_SESSION['csrf'] = bin2hex(random_bytes(16));
@@ -105,10 +108,19 @@ if (($argv[1] ?? '') === '--fungsi') {
     $pid = (int) ($argv[3] ?? 0);
     $arg = array_slice($argv, 4);
     $_SESSION['user_id'] = 2;
+    $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
     $kini = date('Y-m-d H:i', strtotime(sekarang()));
     try {
         if ($jenis === 'konfirmasi') {
             echo json_encode(['status' => konfirmasi_persiapan($pid, 2)['status']]);
+        } elseif ($jenis === 'ubah_deadline') {
+            // Sejak FIX-01 form tidak lagi menerima deadline manual; perubahan deadline lama (sebelum fitur otomatis) disimulasikan
+            // lewat ubah_proyek() dengan deadline eksplisit, lalu sinkron seperti bootstrap sesudah POST.
+            $p = cari_proyek($pid);
+            $isi = array_intersect_key($p, array_flip(['nama', 'klien', 'lokasi', 'mulai', 'selesai', 'status', 'pic_id', 'catatan']));
+            $h = ubah_proyek($pid, ['deadline_persiapan' => $arg[0]] + $isi);
+            sinkron_konfirmasi_persiapan();
+            echo json_encode(['status' => $h['status']]);
         } elseif ($jenis === 'checklist') {
             echo json_encode(['status' => simpan_checklist_persiapan($pid, $arg[0] === '' ? [] : array_map('intval', explode(',', $arg[0])), 2)['status']]);
         } elseif ($jenis === 'status') {
@@ -129,6 +141,7 @@ if (($argv[1] ?? '') === '--fungsi') {
         } elseif (str_starts_with($jenis, 'rb_')) {
             // Pengguna sesi 99999 tidak ada: INSERT riwayat_aktivitas (langkah terakhir) melanggar FOREIGN KEY -> ROLLBACK.
             $_SESSION['user_id'] = 99999;
+            $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
             if ($jenis === 'rb_konfirmasi') {
                 konfirmasi_persiapan($pid, 2);
             } elseif ($jenis === 'rb_checklist') {
@@ -227,6 +240,7 @@ function proses_anak(array $arg): array
 
 function minta(string $sid, ?int $user, string $halaman, array $get = [], ?array $post = null, $csrf = true): array
 {
+    $post = form_jadwal($post);
     [$proses, $pipa] = proses_anak(['--permintaan']);
     fwrite($pipa[0], json_encode(['sid' => $sid, 'user_id' => $user, 'halaman' => $halaman, 'get' => $get, 'post' => $post, 'csrf' => $csrf]));
     fclose($pipa[0]);
@@ -325,8 +339,11 @@ function alokasi_uji(int $pid, string $nama, int $kategori, array $isi): int
 {
     global $D;
     $jumlah = $isi['sumber'] === 'Studio' ? 1 : (int) $isi['jumlah'];
-    minta('admin', SA, $D, ['id' => (string) $pid], ['aksi' => 'simpan_kebutuhan', 'id' => '', 'nama' => $nama, 'acuan' => '', 'kategori_id' => (string) $kategori, 'jumlah' => (string) $jumlah]);
-    $kid = (int) satu('SELECT id FROM kebutuhan_proyek WHERE proyek_id = :p AND nama = :n', ['p' => $pid, 'n' => $nama]);
+    minta('admin', SA, $D, ['id' => (string) $pid], ['aksi' => 'simpan_kebutuhan', 'id' => '', 'acuan' => '', 'kategori_id' => (string) $kategori, 'jumlah' => (string) $jumlah]);
+    // Nama kebutuhan diisi server (FIX-03: model atau kategori). Kebutuhan terbaru diberi label nama uji, seperti data lama
+    // yang namanya ditulis manual, agar pemeriksaan berikutnya bisa mencarinya.
+    $kid = (int) satu('SELECT id FROM kebutuhan_proyek WHERE proyek_id = :p ORDER BY id DESC LIMIT 1', ['p' => $pid]);
+    jalankan('UPDATE kebutuhan_proyek SET nama = :n WHERE id = :k', ['n' => $nama, 'k' => $kid]);
     minta('admin', SA, $D, ['id' => (string) $pid], $isi + ['aksi' => 'tambah_alokasi', 'kebutuhan_id' => (string) $kid, 'perlengkapan_id' => '', 'nama_barang' => '',
         'vendor' => '', 'pemilik_id' => '', 'jumlah' => '1', 'status' => 'Dikonfirmasi', 'catatan' => '']);
     return (int) satu('SELECT id FROM alokasi_barang WHERE kebutuhan_id = :k', ['k' => $kid]);
@@ -360,6 +377,7 @@ $unit = semua("SELECT u.id, u.kode_unit, u.kategori_id, u.kondisi FROM perlengka
                WHERE u.status_aktif = 'Aktif' AND u.kondisi = 'Baik'
                  AND NOT EXISTS (SELECT 1 FROM alokasi_barang a JOIN v_saldo_alokasi v ON v.alokasi_id = a.id WHERE a.perlengkapan_id = u.id AND v.sisa > 0)
                  AND NOT EXISTS (SELECT 1 FROM alokasi_barang a WHERE a.perlengkapan_id = u.id AND a.status <> 'Dibatalkan' AND a.tgl_selesai >= '2027-05-01')
+                 AND " . SYARAT_UNIT_BEBAS_UJI . "
                ORDER BY u.id LIMIT 2");
 if (count($unit) < 2) {
     echo "[BERHENTI] Database uji tidak punya 2 unit Studio aktif berkondisi Baik yang bebas.\n";
@@ -524,8 +542,12 @@ $h = minta('petugasLain', PI, $D, ['id' => (string) $p3, 'tab' => 'persiapan']);
 cek('P20c halaman Persiapan tetap konsisten setelah keluar-kembali (masih dikonfirmasi)', bersih($h) && str_contains($h['html'], 'Persiapan Dikonfirmasi Selesai'));
 
 echo "\n== P13, P14 Deadline\n";
+$deadline_p2 = satu("SELECT TO_CHAR(deadline_persiapan, 'YYYY-MM-DD HH24:MI') FROM proyek WHERE id = :p", ['p' => $p2]);
 $h = minta('admin', SA, $L, [], ['aksi' => 'simpan_proyek', 'id' => (string) $p2, 'nama' => 'UJI4B Dua', 'klien' => 'Klien Uji', 'lokasi' => 'Malang',
     'mulai' => '2027-05-20T08:00', 'selesai' => '2027-05-20T17:00', 'deadline_persiapan' => '2026-11-01T20:00', 'pic_id' => (string) RIZKY, 'status' => 'Dijadwalkan', 'catatan' => '']);
+cek('P13 (FIX-01) deadline manual dari form diabaikan: tanggal mulai tetap -> deadline tersimpan tidak berubah',
+    satu("SELECT TO_CHAR(deadline_persiapan, 'YYYY-MM-DD HH24:MI') FROM proyek WHERE id = :p", ['p' => $p2]) === $deadline_p2 && dikonfirmasi($p2), $h['pesan']);
+$r = fungsi('ubah_deadline', $p2, ['2026-11-01 20:00']);
 $h = minta('riwayatB', PI, 'pages/riwayat.php');
 $pos = strpos($h['html'], 'Persiapan Dikonfirmasi Selesai · ' . $kode2);
 $baris = $pos === false ? '' : substr($h['html'], $pos, (strpos($h['html'], '</li>', $pos) ?: $pos + 1500) - $pos);
@@ -533,6 +555,8 @@ cek('P13a deadline dimajukan setelah konfirmasi: penilaian historis tetap Tepat 
     && str_contains($baris, 'Tepat Waktu') && !str_contains($baris, 'Terlambat') && str_contains($baris, 'Deadline diubah setelah konfirmasi'), strip_tags(substr($baris, 0, 300)));
 cek('P13b konfirmasi tidak dicabut karena perubahan deadline', dikonfirmasi($p2));
 $p4 = buat_proyek_uji('UJI4B Lewat', '2027-06-20', '2026-11-05T20:00');
+// Deadline yang sudah lewat tidak bisa lagi dibuat lewat form (FIX-01: otomatis H-1); disimulasikan sebagai data lama.
+jalankan("UPDATE proyek SET deadline_persiapan = '2026-11-05 20:00' WHERE id = :p", ['p' => $p4]);
 $a4 = kru_uji($p4, 'UJI4B Lewat');
 $kode4 = (string) satu('SELECT kode FROM proyek WHERE id = :p', ['p' => $p4]);
 $h = minta('petugasB', PI, $D, ['id' => (string) $p4, 'tab' => 'persiapan']);

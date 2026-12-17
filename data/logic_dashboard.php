@@ -49,10 +49,10 @@ function kpi_insiden(): array
     return $hasil;
 }
 
-// Kondisi fisik unit Studio aktif; unit Nonaktif dihitung terpisah (tidak dipakai lagi).
+// Kondisi fisik unit Studio aktif; unit Nonaktif dihitung terpisah (tidak dipakai lagi). FIX-06: termasuk kondisi Hilang.
 function kondisi_aset(): array
 {
-    $hasil = ['Baik' => 0, 'Maintenance' => 0, 'Rusak' => 0, 'nonaktif' => 0];
+    $hasil = ['Baik' => 0, 'Maintenance' => 0, 'Rusak' => 0, 'Hilang' => 0, 'nonaktif' => 0];
     foreach (semua_perlengkapan() as $u) {
         if ($u['status_aktif'] === 'Aktif') {
             $hasil[$u['kondisi']]++;
@@ -113,7 +113,7 @@ function masalah_operasional(): array
                         $detail . '&tab=kebutuhan', $mulai);
                 } elseif (empty($a['diterima_pada']) && $mulai <= $dekat) {
                     $catat($acara_segera || $persiapan['lewat'], 'truck', 'Rental belum diterima dari vendor', $a['nama_barang'] . ' · ' . $a['vendor'] . ' · ' . $proyek['kode']
-                        . ' mulai ' . tgl($proyek['mulai'], 'singkat'), 'pages/perlengkapan.php?tab=eksternal', $mulai);
+                        . ' mulai ' . tgl($proyek['mulai'], 'singkat'), 'pages/perlengkapan.php?tab=eksternal&proyek=' . $pid . '#alokasi-' . (int) $a['id'], $mulai);
                 }
                 continue;
             }
@@ -125,8 +125,8 @@ function masalah_operasional(): array
                 continue;
             }
             if ($unit['kondisi'] !== 'Baik' || $unit['status_aktif'] !== 'Aktif') {
-                $catat($acara_segera, 'wrench', $unit['kode_unit'] . ' dialokasikan tetapi ' . ($unit['status_aktif'] !== 'Aktif' ? 'nonaktif' : 'berkondisi ' . $unit['kondisi']),
-                    'Dibutuhkan ' . $proyek['kode'] . ' mulai ' . tgl($a['tgl_mulai'], 'singkat') . '. Ganti unit atau selesaikan perbaikannya.', $detail . '&tab=kebutuhan', $a['tgl_mulai']);
+                $catat($acara_segera || $unit['kondisi'] === 'Hilang', 'wrench', $unit['kode_unit'] . ' dialokasikan tetapi ' . ($unit['status_aktif'] !== 'Aktif' ? 'nonaktif' : 'berkondisi ' . $unit['kondisi']),
+                    'Dibutuhkan ' . $proyek['kode'] . ' mulai ' . tgl($a['tgl_mulai'], 'singkat') . '. ' . ($unit['kondisi'] === 'Hilang' ? 'Unit hilang: ganti unit atau batalkan alokasinya.' : 'Ganti unit atau selesaikan perbaikannya.'), $detail . '&tab=kebutuhan', $a['tgl_mulai']);
             }
             // Unit masih keluar di proyek lain yang jadwal acaranya sudah selesai, atau jadwalnya beririsan: fisiknya belum ada di studio.
             $keluar = alokasi_keluar_unit((int) $unit['id']);
@@ -182,7 +182,7 @@ function tugas_petugas(): array
         if ($a['status'] === 'Direncanakan' && $proyek && proyek_aktif($proyek)) {
             $tindakan = 'Menunggu konfirmasi vendor';
         } elseif (!$info['diterima'] && $proyek && proyek_aktif($proyek)) {
-            $tindakan = 'Catat penerimaan dari vendor';
+            $tindakan = 'Catat barang sewa dari vendor';
         } elseif ($info['diterima'] && !sedang_keluar($a) && (isset($serah['kembali']) || !$proyek || !proyek_aktif($proyek))) {
             $tindakan = 'Kembalikan ke vendor';
         } else {

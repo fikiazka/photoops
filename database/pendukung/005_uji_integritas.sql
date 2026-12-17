@@ -1,5 +1,5 @@
 -- PhotoOps — uji struktur dan integritas data. Skrip psql (memakai \echo dan \if), bukan untuk pgAdmin.
--- Jalankan sebagai admin pada database uji yang dibuat dari 001 + 002 + 003:
+-- Jalankan sebagai admin pada database uji yang dibuat dari 001 + pendukung/002_fixture_uji.sql + 003 (reset_db_uji.sql):
 --   psql -U postgres -d photoops_si3_test -f database/pendukung/005_uji_integritas.sql
 -- Semua perubahan dibatalkan dengan ROLLBACK di akhir. Setiap baris hasil diawali LULUS atau GAGAL.
 -- Bagian B sengaja memicu error; pesan ERROR dari PostgreSQL yang muncul adalah bukti penolakannya.
@@ -12,7 +12,7 @@ BEGIN;
 
 \echo '== A. Struktur dan konsistensi data contoh'
 
-SELECT CASE WHEN COUNT(*) = 14 THEN 'LULUS' ELSE 'GAGAL' END || '|A01 jumlah tabel = 14 (' || COUNT(*) || ')'
+SELECT CASE WHEN COUNT(*) = 16 THEN 'LULUS' ELSE 'GAGAL' END || '|A01 jumlah tabel = 16 (' || COUNT(*) || ')'
 FROM information_schema.tables
 WHERE table_schema = 'public' AND table_type = 'BASE TABLE';
 
@@ -101,10 +101,22 @@ SELECT CASE WHEN NOT has_table_privilege('photoops_si3_app', 'transaksi_barang',
              AND NOT has_table_privilege('photoops_si3_app', 'transaksi_barang', 'DELETE')
              AND NOT has_table_privilege('photoops_si3_app', 'detail_transaksi', 'DELETE')
              AND NOT has_table_privilege('photoops_si3_app', 'riwayat_aktivitas', 'UPDATE')
+             -- FIX-10 (migrasi 008): akun, proyek, unit tidak pernah dihapus aplikasi -> tanpa DELETE; SELECT/INSERT/UPDATE tetap.
              AND NOT has_table_privilege('photoops_si3_app', 'pengguna', 'DELETE')
-             AND has_table_privilege('photoops_si3_app', 'proyek', 'DELETE')
+             AND NOT has_table_privilege('photoops_si3_app', 'proyek', 'DELETE')
+             AND NOT has_table_privilege('photoops_si3_app', 'perlengkapan', 'DELETE')
+             AND (SELECT bool_and(has_table_privilege('photoops_si3_app', t, h)) FROM unnest(ARRAY['pengguna', 'proyek', 'perlengkapan']) t,
+                  unnest(ARRAY['SELECT', 'INSERT', 'UPDATE']) h)
+             AND has_table_privilege('photoops_si3_app', 'kebutuhan_proyek', 'DELETE') -- hapus kebutuhan/alokasi tetap dipakai aplikasi
+             AND has_table_privilege('photoops_si3_app', 'alokasi_barang', 'DELETE')
+             AND has_table_privilege('photoops_si3_app', 'recheck_lapangan', 'INSERT')
+             AND has_table_privilege('photoops_si3_app', 'detail_recheck_lapangan', 'INSERT')
+             AND NOT has_table_privilege('photoops_si3_app', 'recheck_lapangan', 'UPDATE')
+             AND NOT has_table_privilege('photoops_si3_app', 'recheck_lapangan', 'DELETE')
+             AND NOT has_table_privilege('photoops_si3_app', 'detail_recheck_lapangan', 'UPDATE')
+             AND NOT has_table_privilege('photoops_si3_app', 'detail_recheck_lapangan', 'DELETE')
              AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = 'photoops_si3_app')
-            THEN 'LULUS' ELSE 'GAGAL' END || '|A16 hak akses role aplikasi minimum (histori tidak bisa diubah/dihapus, bukan superuser)';
+            THEN 'LULUS' ELSE 'GAGAL' END || '|A16 hak akses role aplikasi minimum (histori dan recheck tidak bisa diubah/dihapus; pengguna, proyek, perlengkapan tanpa DELETE; bukan superuser)';
 
 \echo '== B. Perintah yang harus ditolak database'
 
@@ -154,11 +166,11 @@ INSERT INTO perlengkapan (kode_unit, nama, merek, kategori_id) VALUES ('CAM-001'
 ROLLBACK TO SAVEPOINT uji;
 
 SAVEPOINT uji;
-UPDATE perlengkapan SET kondisi = 'Hilang' WHERE id = 1;
+UPDATE perlengkapan SET kondisi = 'Dicuri' WHERE id = 1;
 \if :ERROR
-\echo 'LULUS|B06 kondisi unit di luar Baik/Maintenance/Rusak ditolak (CHECK)'
+\echo 'LULUS|B06 kondisi unit di luar Baik/Maintenance/Rusak/Hilang ditolak (CHECK)'
 \else
-\echo 'GAGAL|B06 kondisi unit di luar Baik/Maintenance/Rusak ditolak (CHECK)'
+\echo 'GAGAL|B06 kondisi unit di luar Baik/Maintenance/Rusak/Hilang ditolak (CHECK)'
 \endif
 ROLLBACK TO SAVEPOINT uji;
 
@@ -396,7 +408,234 @@ DELETE FROM alokasi_barang WHERE id = 1;
 \endif
 ROLLBACK TO SAVEPOINT uji;
 
+-- FIX-06: laporan kehilangan (jenis Hilang) wajib menunjuk rincian barang keluar; hasil hanya untuk laporan kehilangan dan
+-- terisi tepat saat laporan Selesai (ck_insiden_kehilangan).
+SAVEPOINT uji;
+INSERT INTO laporan_insiden (kode, perlengkapan_id, proyek_id, jenis, waktu, deskripsi, pelapor_id)
+VALUES ('INS-902', (SELECT perlengkapan_id FROM alokasi_barang WHERE id = 8), 3, 'Hilang', '2026-11-07 10:00', 'hilang tanpa rincian keluar', 2);
+\if :ERROR
+\echo 'LULUS|B33 laporan kehilangan tanpa rincian barang keluar ditolak (CHECK)'
+\else
+\echo 'GAGAL|B33 laporan kehilangan tanpa rincian barang keluar ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+INSERT INTO laporan_insiden (kode, perlengkapan_id, detail_id, jenis, waktu, deskripsi, status, pelapor_id)
+VALUES ('INS-903', (SELECT perlengkapan_id FROM alokasi_barang WHERE id = 8),
+        (SELECT d.id FROM detail_transaksi d JOIN transaksi_barang t ON t.id = d.transaksi_id WHERE t.jenis = 'Keluar' AND d.alokasi_id = 8),
+        'Hilang', '2026-11-07 10:00', 'selesai tanpa hasil', 'Selesai', 2);
+\if :ERROR
+\echo 'LULUS|B34 laporan kehilangan Selesai tanpa hasil/penyelesai ditolak (CHECK)'
+\else
+\echo 'GAGAL|B34 laporan kehilangan Selesai tanpa hasil/penyelesai ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+UPDATE laporan_insiden SET hasil = 'Ditemukan' WHERE id = 1;
+\if :ERROR
+\echo 'LULUS|B35 hasil kehilangan pada insiden Rusak/Masalah Teknis ditolak (CHECK)'
+\else
+\echo 'GAGAL|B35 hasil kehilangan pada insiden Rusak/Masalah Teknis ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+UPDATE perlengkapan SET kondisi = 'Hilang' WHERE id = (SELECT perlengkapan_id FROM alokasi_barang WHERE id = 8);
+INSERT INTO laporan_insiden (kode, perlengkapan_id, proyek_id, detail_id, jenis, waktu, deskripsi, pelapor_id)
+VALUES ('INS-904', (SELECT perlengkapan_id FROM alokasi_barang WHERE id = 8), NULL,
+        (SELECT d.id FROM detail_transaksi d JOIN transaksi_barang t ON t.id = d.transaksi_id WHERE t.jenis = 'Keluar' AND d.alokasi_id = 8),
+        'Hilang', '2026-11-07 10:00', 'uji saldo kehilangan', 2);
+SELECT CASE WHEN sisa = 1 AND hilang_ditangani = 1 AND hilang_selesai = 0 AND sisa_kewajiban = 1 THEN 'LULUS' ELSE 'GAGAL' END
+       || '|B36 kehilangan ditangani: sisa fisik 1, kewajiban tetap 1 (' || sisa || '/' || hilang_ditangani || '/' || sisa_kewajiban || ')'
+FROM v_saldo_alokasi WHERE alokasi_id = 8;
+UPDATE laporan_insiden SET status = 'Selesai', hasil = 'Tidak Ditemukan', diselesaikan_pada = '2026-11-08 09:00', diselesaikan_oleh = 1,
+       catatan_selesai = 'pencarian tidak berhasil' WHERE kode = 'INS-904';
+SELECT CASE WHEN sisa = 1 AND jumlah_kembali = 0 AND hilang_ditangani = 0 AND hilang_selesai = 1 AND sisa_kewajiban = 0 THEN 'LULUS' ELSE 'GAGAL' END
+       || '|B37 kehilangan diselesaikan: sisa fisik tetap 1 (tanpa transaksi kembali), kewajiban 0 (' || sisa || '/' || hilang_selesai || '/' || sisa_kewajiban || ')'
+FROM v_saldo_alokasi WHERE alokasi_id = 8;
+-- Barang yang kasusnya sudah diselesaikan kemudian ditemukan dan diterima kembali (pemulihan skenario B): keputusan
+-- administratif tetap tersimpan, tetapi saldo operasional tidak lagi menghitungnya sebagai hilang.
+INSERT INTO transaksi_barang (kode, proyek_id, jenis, waktu, petugas_id) VALUES ('TRX-905', (SELECT proyek_id FROM v_saldo_alokasi WHERE alokasi_id = 8), 'Kembali', '2026-11-09 10:00', 2);
+INSERT INTO detail_transaksi (transaksi_id, alokasi_id, kondisi, jumlah) VALUES ((SELECT id FROM transaksi_barang WHERE kode = 'TRX-905'), 8, 'Baik', 1);
+SELECT CASE WHEN jumlah_keluar = 1 AND jumlah_kembali = 1 AND sisa = 0 AND hilang_ditangani = 0 AND hilang_selesai = 0 AND sisa_kewajiban = 0
+                 AND (SELECT hasil FROM laporan_insiden WHERE kode = 'INS-904') = 'Tidak Ditemukan' THEN 'LULUS' ELSE 'GAGAL' END
+       || '|B42 ditemukan setelah diselesaikan: kembali fisik 1, sisa 0, hilang diselesaikan 0, kewajiban 0, keputusan tetap tercatat ('
+       || jumlah_kembali || '/' || sisa || '/' || hilang_selesai || '/' || sisa_kewajiban || ')'
+FROM v_saldo_alokasi WHERE alokasi_id = 8;
+ROLLBACK TO SAVEPOINT uji;
+
+-- ck_insiden_kehilangan: data penyelesaian tidak boleh setengah-setengah.
+SAVEPOINT uji;
+INSERT INTO laporan_insiden (kode, perlengkapan_id, detail_id, jenis, waktu, deskripsi, status, pelapor_id, hasil)
+VALUES ('INS-906', (SELECT perlengkapan_id FROM alokasi_barang WHERE id = 8),
+        (SELECT d.id FROM detail_transaksi d JOIN transaksi_barang t ON t.id = d.transaksi_id WHERE t.jenis = 'Keluar' AND d.alokasi_id = 8),
+        'Hilang', '2026-11-07 10:00', 'masih dilaporkan tetapi punya hasil', 'Dilaporkan', 2, 'Tidak Ditemukan');
+\if :ERROR
+\echo 'LULUS|B38 laporan kehilangan yang belum Selesai tidak boleh punya hasil (CHECK)'
+\else
+\echo 'GAGAL|B38 laporan kehilangan yang belum Selesai tidak boleh punya hasil (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+INSERT INTO laporan_insiden (kode, perlengkapan_id, detail_id, jenis, waktu, deskripsi, status, pelapor_id, hasil, diselesaikan_pada, diselesaikan_oleh)
+VALUES ('INS-907', (SELECT perlengkapan_id FROM alokasi_barang WHERE id = 8),
+        (SELECT d.id FROM detail_transaksi d JOIN transaksi_barang t ON t.id = d.transaksi_id WHERE t.jenis = 'Keluar' AND d.alokasi_id = 8),
+        'Hilang', '2026-11-07 10:00', 'selesai tanpa catatan', 'Selesai', 2, 'Tidak Ditemukan', '2026-11-08 09:00', 1);
+\if :ERROR
+\echo 'LULUS|B39 laporan kehilangan Selesai tanpa catatan penyelesaian ditolak (CHECK)'
+\else
+\echo 'GAGAL|B39 laporan kehilangan Selesai tanpa catatan penyelesaian ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+UPDATE laporan_insiden SET status = 'Selesai', diselesaikan_pada = '2026-11-08 09:00' WHERE id = 1;
+\if :ERROR
+\echo 'LULUS|B40 waktu penyelesaian tanpa penyelesai ditolak (CHECK)'
+\else
+\echo 'GAGAL|B40 waktu penyelesaian tanpa penyelesai ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+UPDATE laporan_insiden SET catatan_selesai = 'catatan sebelum selesai' WHERE id = (SELECT MIN(id) FROM laporan_insiden WHERE status <> 'Selesai');
+\if :ERROR
+\echo 'LULUS|B41 catatan penyelesaian pada insiden yang belum Selesai ditolak (CHECK)'
+\else
+\echo 'GAGAL|B41 catatan penyelesaian pada insiden yang belum Selesai ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+-- FIX-08 recheck lapangan: kepala uji untuk PRJ proyek 7 (alokasi 25 Studio sisa 1, alokasi 41 Milik Kru sisa 1).
+SAVEPOINT uji_recheck;
+INSERT INTO recheck_lapangan (proyek_id, diperiksa_oleh, waktu_konfirmasi) VALUES (7, (SELECT pic_id FROM proyek WHERE id = 7), '2026-11-07 17:00');
+INSERT INTO detail_recheck_lapangan (recheck_id, alokasi_id, jumlah_diperiksa, jumlah_ditemukan, catatan) VALUES ((SELECT id FROM recheck_lapangan WHERE proyek_id = 7), 25, 1, 1, '');
+INSERT INTO detail_recheck_lapangan (recheck_id, alokasi_id, jumlah_diperiksa, jumlah_ditemukan, catatan) VALUES ((SELECT id FROM recheck_lapangan WHERE proyek_id = 7), 41, 1, 0, 'tidak ada di lokasi');
+SELECT CASE WHEN COUNT(*) = 2 AND SUM(jumlah_diperiksa - jumlah_ditemukan) = 1 THEN 'LULUS' ELSE 'GAGAL' END
+       || '|B43 recheck sah tersimpan: 2 rincian, 1 unit tidak ditemukan dengan catatan'
+FROM detail_recheck_lapangan WHERE recheck_id = (SELECT id FROM recheck_lapangan WHERE proyek_id = 7);
+SELECT CASE WHEN (SELECT sisa FROM v_saldo_alokasi WHERE alokasi_id = 41) = 1 AND (SELECT sisa FROM v_saldo_alokasi WHERE alokasi_id = 25) = 1
+                 AND (SELECT kondisi FROM perlengkapan WHERE id = (SELECT perlengkapan_id FROM alokasi_barang WHERE id = 25)) <> 'Hilang'
+            THEN 'LULUS' ELSE 'GAGAL' END || '|B44 recheck tidak mengubah saldo fisik maupun kondisi unit';
+
+SAVEPOINT uji;
+INSERT INTO recheck_lapangan (proyek_id, diperiksa_oleh, waktu_konfirmasi) VALUES (7, (SELECT pic_id FROM proyek WHERE id = 7), '2026-11-07 18:00');
+\if :ERROR
+\echo 'LULUS|B45 recheck kedua untuk proyek yang sama ditolak (UNIQUE)'
+\else
+\echo 'GAGAL|B45 recheck kedua untuk proyek yang sama ditolak (UNIQUE)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+INSERT INTO detail_recheck_lapangan (recheck_id, alokasi_id, jumlah_diperiksa, jumlah_ditemukan, catatan) VALUES ((SELECT id FROM recheck_lapangan WHERE proyek_id = 7), 25, 1, 1, '');
+\if :ERROR
+\echo 'LULUS|B46 alokasi yang sama dua kali dalam satu recheck ditolak (UNIQUE)'
+\else
+\echo 'GAGAL|B46 alokasi yang sama dua kali dalam satu recheck ditolak (UNIQUE)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+UPDATE detail_recheck_lapangan SET jumlah_diperiksa = 0, jumlah_ditemukan = 0 WHERE alokasi_id = 25;
+\if :ERROR
+\echo 'LULUS|B47 jumlah diperiksa 0 ditolak (CHECK)'
+\else
+\echo 'GAGAL|B47 jumlah diperiksa 0 ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+UPDATE detail_recheck_lapangan SET jumlah_ditemukan = 2 WHERE alokasi_id = 25;
+\if :ERROR
+\echo 'LULUS|B48 jumlah ditemukan melebihi jumlah diperiksa ditolak (CHECK)'
+\else
+\echo 'GAGAL|B48 jumlah ditemukan melebihi jumlah diperiksa ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+UPDATE detail_recheck_lapangan SET jumlah_ditemukan = -1 WHERE alokasi_id = 41;
+\if :ERROR
+\echo 'LULUS|B49 jumlah ditemukan negatif ditolak (CHECK)'
+\else
+\echo 'GAGAL|B49 jumlah ditemukan negatif ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+UPDATE detail_recheck_lapangan SET catatan = '    ' WHERE alokasi_id = 41;
+\if :ERROR
+\echo 'LULUS|B50 kekurangan tanpa catatan (hanya spasi) ditolak (CHECK)'
+\else
+\echo 'GAGAL|B50 kekurangan tanpa catatan (hanya spasi) ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+DELETE FROM recheck_lapangan WHERE proyek_id = 7;
+\if :ERROR
+\echo 'LULUS|B51 kepala recheck yang punya rincian tidak bisa dihapus (FOREIGN KEY tanpa CASCADE)'
+\else
+\echo 'GAGAL|B51 kepala recheck yang punya rincian tidak bisa dihapus (FOREIGN KEY tanpa CASCADE)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+DELETE FROM pengguna WHERE id = (SELECT diperiksa_oleh FROM recheck_lapangan WHERE proyek_id = 7);
+\if :ERROR
+\echo 'LULUS|B52 akun pemeriksa recheck tidak bisa dihapus (FOREIGN KEY)'
+\else
+\echo 'GAGAL|B52 akun pemeriksa recheck tidak bisa dihapus (FOREIGN KEY)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+INSERT INTO riwayat_aktivitas (waktu, aksi) VALUES ('2026-11-07 17:00', 'Recheck');
+\if :ERROR
+\echo 'LULUS|B53 aksi riwayat di luar daftar tetap ditolak (CHECK)'
+\else
+\echo 'GAGAL|B53 aksi riwayat di luar daftar tetap ditolak (CHECK)'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+SAVEPOINT uji;
+INSERT INTO riwayat_aktivitas (waktu, pengguna_id, aksi, objek, keterangan) VALUES ('2026-11-07 17:00', 3, 'Recheck Lapangan', 'uji', 'uji');
+\if :ERROR
+\echo 'GAGAL|B54 aksi riwayat Recheck Lapangan diterima'
+\else
+\echo 'LULUS|B54 aksi riwayat Recheck Lapangan diterima'
+\endif
+ROLLBACK TO SAVEPOINT uji;
+
+-- C06 (FIX-08): rincian recheck merujuk alokasi milik proyek kepalanya yang sudah keluar; unit Studio diperiksa 1 unit.
+-- Aturan lintas tabel, dijaga konfirmasi_recheck() di dalam kunci proyek; kueri ini memeriksa data yang ada (termasuk data uji di atas).
+SELECT CASE WHEN COUNT(*) = 0 THEN 'LULUS' ELSE 'GAGAL' END || '|C06 rincian recheck konsisten dengan proyek dan barang keluarnya (' || COUNT(*) || ' tidak konsisten)'
+FROM detail_recheck_lapangan d
+JOIN recheck_lapangan r ON r.id = d.recheck_id
+JOIN alokasi_barang a ON a.id = d.alokasi_id
+JOIN kebutuhan_proyek k ON k.id = a.kebutuhan_id
+WHERE k.proyek_id <> r.proyek_id OR (a.sumber = 'Studio' AND d.jumlah_diperiksa <> 1)
+   OR NOT EXISTS (SELECT 1 FROM v_saldo_alokasi v WHERE v.alokasi_id = d.alokasi_id AND v.jumlah_keluar >= d.jumlah_diperiksa);
+ROLLBACK TO SAVEPOINT uji_recheck;
+
 \echo '== C. Aturan yang dijaga aplikasi dalam transaksi (dibuktikan dengan kueri yang dipakai aplikasi)'
+
+-- C00 (FIX-06): setiap laporan kehilangan merujuk rincian transaksi KELUAR dari alokasi Studio untuk unit dan proyek yang
+-- sama. Tidak bisa dijadikan CHECK (lintas tabel); dijaga catat_kehilangan() yang mengambil rincian itu dari alokasi yang
+-- dikunci. Kueri ini memeriksa data yang ada.
+SELECT CASE WHEN COUNT(*) = 0 THEN 'LULUS' ELSE 'GAGAL' END || '|C00 laporan kehilangan konsisten dengan barang keluarnya (' || COUNT(*) || ' tidak konsisten)'
+FROM laporan_insiden i
+LEFT JOIN detail_transaksi d ON d.id = i.detail_id
+LEFT JOIN transaksi_barang t ON t.id = d.transaksi_id
+LEFT JOIN alokasi_barang a ON a.id = d.alokasi_id
+LEFT JOIN kebutuhan_proyek k ON k.id = a.kebutuhan_id
+WHERE i.jenis = 'Hilang'
+  AND (t.jenis IS DISTINCT FROM 'Keluar' OR a.sumber IS DISTINCT FROM 'Studio' OR a.perlengkapan_id IS DISTINCT FROM i.perlengkapan_id
+       OR i.proyek_id IS DISTINCT FROM k.proyek_id OR t.proyek_id IS DISTINCT FROM k.proyek_id);
 
 -- C01: CAM-001 (id 1) diminta PRJ-022 (id 4) pada 7–8 Nov: bentrok dengan PRJ-021 (6–8 Nov).
 SELECT CASE WHEN STRING_AGG(p.kode, ',') = 'PRJ-021' THEN 'LULUS' ELSE 'GAGAL' END

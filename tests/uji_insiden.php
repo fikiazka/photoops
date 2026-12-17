@@ -14,6 +14,8 @@ if (PHP_SAPI !== 'cli') {
 
 define('AKAR_UJI', dirname(__DIR__));
 define('FOLDER_SESI', sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'photoops_uji4c_sesi');
+require __DIR__ . '/tanggal_uji.php';
+require __DIR__ . '/bantu_sidik_uji.php'; // FIX-10 F-05: sidik kata sandi untuk session uji
 
 if (($argv[1] ?? '') === '--permintaan') {
     $r = json_decode(stream_get_contents(STDIN), true);
@@ -27,6 +29,7 @@ if (($argv[1] ?? '') === '--permintaan') {
         unset($_SESSION['user_id']);
     } else {
         $_SESSION['user_id'] = $r['user_id'];
+        $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
     }
     if (empty($_SESSION['csrf'])) {
         $_SESSION['csrf'] = bin2hex(random_bytes(16));
@@ -99,6 +102,7 @@ if (($argv[1] ?? '') === '--fungsi') {
     $jenis = $argv[2];
     $arg = array_slice($argv, 3);
     $_SESSION['user_id'] = 2;
+    $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
     $kini = date('Y-m-d H:i', strtotime(sekarang()));
     try {
         if ($jenis === 'lapor') {
@@ -125,6 +129,7 @@ if (($argv[1] ?? '') === '--fungsi') {
         } elseif ($jenis === 'rb_status') {
             // Pengguna sesi 99999 tidak ada: INSERT riwayat (langkah terakhir) melanggar FOREIGN KEY -> ROLLBACK.
             $_SESSION['user_id'] = 99999;
+            $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
             ubah_status_insiden((int) $arg[0], $arg[1], $arg[2] ?? '');
             echo json_encode(['status' => 'TANPA_GALAT']);
         }
@@ -219,6 +224,7 @@ function proses_anak(array $arg): array
 
 function minta(string $sid, ?int $user, string $halaman, array $get = [], ?array $post = null, $csrf = true): array
 {
+    $post = form_jadwal($post);
     [$proses, $pipa] = proses_anak(['--permintaan']);
     fwrite($pipa[0], json_encode(['sid' => $sid, 'user_id' => $user, 'halaman' => $halaman, 'get' => $get, 'post' => $post, 'csrf' => $csrf]));
     fclose($pipa[0]);
@@ -313,8 +319,11 @@ function alokasi_uji(int $pid, string $nama, int $kategori, array $isi): int
 {
     global $D;
     $jumlah = $isi['sumber'] === 'Studio' ? 1 : (int) $isi['jumlah'];
-    minta('admin', SA, $D, ['id' => (string) $pid], ['aksi' => 'simpan_kebutuhan', 'id' => '', 'nama' => $nama, 'acuan' => '', 'kategori_id' => (string) $kategori, 'jumlah' => (string) $jumlah]);
-    $kid = (int) satu('SELECT id FROM kebutuhan_proyek WHERE proyek_id = :p AND nama = :n', ['p' => $pid, 'n' => $nama]);
+    minta('admin', SA, $D, ['id' => (string) $pid], ['aksi' => 'simpan_kebutuhan', 'id' => '', 'acuan' => '', 'kategori_id' => (string) $kategori, 'jumlah' => (string) $jumlah]);
+    // Nama kebutuhan diisi server (FIX-03: model atau kategori). Kebutuhan terbaru diberi label nama uji, seperti data lama
+    // yang namanya ditulis manual, agar pemeriksaan berikutnya bisa mencarinya.
+    $kid = (int) satu('SELECT id FROM kebutuhan_proyek WHERE proyek_id = :p ORDER BY id DESC LIMIT 1', ['p' => $pid]);
+    jalankan('UPDATE kebutuhan_proyek SET nama = :n WHERE id = :k', ['n' => $nama, 'k' => $kid]);
     minta('admin', SA, $D, ['id' => (string) $pid], $isi + ['aksi' => 'tambah_alokasi', 'kebutuhan_id' => (string) $kid, 'perlengkapan_id' => '', 'nama_barang' => '',
         'vendor' => '', 'pemilik_id' => '', 'jumlah' => '1', 'status' => 'Dikonfirmasi', 'catatan' => '']);
     return (int) satu('SELECT id FROM alokasi_barang WHERE kebutuhan_id = :k', ['k' => $kid]);
@@ -347,6 +356,7 @@ $unit = semua("SELECT u.id, u.kode_unit, u.kategori_id, u.kondisi FROM perlengka
                WHERE u.status_aktif = 'Aktif' AND u.kondisi = 'Baik'
                  AND NOT EXISTS (SELECT 1 FROM alokasi_barang a JOIN v_saldo_alokasi v ON v.alokasi_id = a.id WHERE a.perlengkapan_id = u.id AND v.sisa > 0)
                  AND NOT EXISTS (SELECT 1 FROM alokasi_barang a WHERE a.perlengkapan_id = u.id AND a.status <> 'Dibatalkan' AND a.tgl_selesai >= '2027-07-01')
+                 AND " . SYARAT_UNIT_BEBAS_UJI . "
                  AND NOT EXISTS (SELECT 1 FROM laporan_insiden i WHERE i.perlengkapan_id = u.id AND i.status <> 'Selesai')
                ORDER BY u.id LIMIT 5");
 if (count($unit) < 5) {
@@ -402,7 +412,7 @@ $h = minta('petugasB', PI, $P, ['tab' => 'insiden']);
 cek('I04a insiden yang sama tampil di browser lain (Petugas)', bersih($h) && str_contains($h['html'], $i2['kode'] ?? '#') && str_contains($h['html'], 'UJI4C laporan manual'));
 $h = minta('petugasB', PI, 'pages/dashboard-petugas.php');
 $terbuka_pg = (int) satu("SELECT COUNT(*) FROM laporan_insiden WHERE status <> 'Selesai'");
-cek('I04b KPI "Insiden terbuka" di dashboard browser lain = jumlah di PostgreSQL', (bool) preg_match('/Insiden terbuka<\/p><p class="kpi-angka[^"]*">' . $terbuka_pg . '</', $h['html']), (string) $terbuka_pg);
+cek('I04b KPI "Insiden terbuka" di dashboard browser lain = jumlah di PostgreSQL', (bool) preg_match('/Insiden terbuka<\/p>\s*<p class="kpi-angka[^"]*">' . $terbuka_pg . '</', $h['html']), (string) $terbuka_pg);
 [$x, $y] = paralel(['--fungsi', 'lapor', (string) $U4['id']], ['--fungsi', 'lapor', (string) $U4['id']]);
 cek('I05 dua laporan bersamaan mendapat kode berbeda (sequence)', ($x['kode'] ?? 'a') !== ($y['kode'] ?? 'a') && preg_match('/^INS-\d+$/', $x['kode'] ?? '')
     && preg_match('/^INS-\d+$/', $y['kode'] ?? '') && (int) satu('SELECT COUNT(*) - COUNT(DISTINCT kode) FROM laporan_insiden') === 0, json_encode([$x, $y]));
@@ -441,10 +451,11 @@ echo "\n== I15 Rollback pengembalian bila insiden gagal\n";
 // Penghalang: ambil satu nomor dari sequence, lalu isi kode nomor BERIKUTNYA. Insiden otomatis pada pengembalian berikut
 // akan bentrok UNIQUE(kode) tepat di INSERT laporan_insiden -> seluruh pengembalian harus di-ROLLBACK.
 $p2 = buat_proyek_uji('UJI4C Dua', '2027-07-20');
-$U6 = semua("SELECT id, kategori_id FROM perlengkapan WHERE status_aktif = 'Aktif' AND kondisi = 'Baik' AND id NOT IN (" . implode(',', array_column($unit, 'id')) . ")
-             AND NOT EXISTS (SELECT 1 FROM alokasi_barang a JOIN v_saldo_alokasi v ON v.alokasi_id = a.id WHERE a.perlengkapan_id = perlengkapan.id AND v.sisa > 0)
-             AND NOT EXISTS (SELECT 1 FROM alokasi_barang a WHERE a.perlengkapan_id = perlengkapan.id AND a.status <> 'Dibatalkan' AND a.tgl_selesai >= '2027-07-01')
-             ORDER BY id LIMIT 1")[0];
+// FIX-05: unit harus benar-benar bebas (tidak dipinjam dan tidak terikat reservasi aktif mana pun), bukan sekadar
+// tanggalnya tidak beririsan — reservasi eksklusif menolak unit yang masih dialokasikan proyek lain.
+$U6 = semua("SELECT u.id, u.kategori_id FROM perlengkapan u WHERE u.status_aktif = 'Aktif' AND u.kondisi = 'Baik' AND u.id NOT IN (" . implode(',', array_column($unit, 'id')) . ")
+             AND " . SYARAT_UNIT_BEBAS_UJI . "
+             ORDER BY u.id LIMIT 1")[0];
 $kondisi_asal[(int) $U6['id']] = 'Baik';
 $a6 = alokasi_uji($p2, 'UJI4C Unit Enam', (int) $U6['kategori_id'], ['sumber' => 'Studio', 'perlengkapan_id' => (string) $U6['id']]);
 minta('admin', SA, $D, ['id' => (string) $p2], ['aksi' => 'simpan_persiapan', 'diperiksa' => [(string) $a6]]);
@@ -624,8 +635,8 @@ $h = minta('sesiLama', SA, $P, ['tab' => 'insiden']);
 $s = json_decode(anak(['--periksa-sesi', 'sesiLama']), true);
 cek('I19a insiden buatan session lama tidak tampil; salinan session dibuang', bersih($h) && !str_contains($h['html'], 'INS-SESI') && !in_array('db', $s['kunci'] ?? ['db'], true));
 $h = minta('admin', SA, $P, ['tab' => 'insiden'], form_insiden(['perlengkapan_id' => (string) $U4['id'], 'deskripsi' => 'UJI4C cek session']));
-cek('I19b membuat insiden tidak menulis data bisnis ke session (hanya user_id/csrf/flash/_form)',
-    !array_diff($h['kunci_sesi'] ?? ['db'], ['user_id', 'csrf', 'flash', '_form']) && insiden('i.deskripsi', 'UJI4C cek session') !== null, json_encode($h['kunci_sesi'] ?? []));
+cek('I19b membuat insiden tidak menulis data bisnis ke session (hanya user_id/_sidik/csrf/flash/_form)',
+    !array_diff($h['kunci_sesi'] ?? ['db'], ['user_id', '_sidik', 'csrf', 'flash', '_form']) && insiden('i.deskripsi', 'UJI4C cek session') !== null, json_encode($h['kunci_sesi'] ?? []));
 
 echo "\n== I20 Frontend dan integrasi\n";
 $masalah = [];

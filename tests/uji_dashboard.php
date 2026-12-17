@@ -14,6 +14,9 @@ if (PHP_SAPI !== 'cli') {
 
 define('AKAR_UJI', dirname(__DIR__));
 define('FOLDER_SESI', sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'photoops_ujidb_sesi');
+require __DIR__ . '/tanggal_uji.php';
+require __DIR__ . '/bantu_sidik_uji.php'; // FIX-10 F-05: sidik kata sandi untuk session uji
+require __DIR__ . '/bantu_admin_uji.php'; // FIX-10 F-04: pembersihan DELETE data uji
 
 if (($argv[1] ?? '') === '--permintaan') {
     $r = json_decode(stream_get_contents(STDIN), true);
@@ -27,6 +30,7 @@ if (($argv[1] ?? '') === '--permintaan') {
         unset($_SESSION['user_id']);
     } else {
         $_SESSION['user_id'] = $r['user_id'];
+        $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
     }
     if (empty($_SESSION['csrf'])) {
         $_SESSION['csrf'] = bin2hex(random_bytes(16));
@@ -77,16 +81,12 @@ if ($pdo->query('SELECT current_database()')->fetchColumn() !== $k['dbname']) {
     echo "[BERHENTI] Koneksi bukan ke {$k['dbname']}.\n";
     exit(1);
 }
-// Tanggal aplikasi di development/uji = tanggal data contoh (includes/konfigurasi.php), kecuali PHOTOOPS_TANGGAL_DEMO diisi.
-if (getenv('PHOTOOPS_TANGGAL_DEMO') || getenv('PHOTOOPS_ENV') === 'production') {
-    echo "[BERHENTI] Jalankan uji tanpa PHOTOOPS_TANGGAL_DEMO dan bukan mode produksi (tanggal harus deterministik).\n";
+// Tanggal aplikasi uji = TANGGAL_UJI, diaktifkan eksplisit lewat PHOTOOPS_TANGGAL_DEMO (tests/tanggal_uji.php).
+if (getenv('PHOTOOPS_ENV') === 'production' || getenv('PHOTOOPS_TANGGAL_DEMO') !== TANGGAL_UJI) {
+    echo "[BERHENTI] Jalankan uji bukan dalam mode produksi, dengan tanggal uji deterministik " . TANGGAL_UJI . ".\n";
     exit(1);
 }
-if (!preg_match("/const TANGGAL_DEMO_LOKAL = '([0-9-]+)'/", (string) file_get_contents(AKAR_UJI . '/includes/konfigurasi.php'), $m)) {
-    echo "[BERHENTI] TANGGAL_DEMO_LOKAL tidak ditemukan di includes/konfigurasi.php.\n";
-    exit(1);
-}
-define('HARI', $m[1]);
+define('HARI', TANGGAL_UJI);
 
 function satu(string $sql, array $p = [])
 {
@@ -118,7 +118,7 @@ function bersihkan(): void
     foreach ($kondisi_asal as $id => $kondisi) {
         jalankan('UPDATE perlengkapan SET kondisi = :k WHERE id = :id', ['k' => $kondisi, 'id' => $id]);
     }
-    jalankan("DELETE FROM pengguna WHERE username = 'ujidb.kosong' AND NOT EXISTS (SELECT 1 FROM riwayat_aktivitas WHERE pengguna_id = pengguna.id)");
+    jalankan_admin_uji("DELETE FROM pengguna WHERE username = 'ujidb.kosong' AND NOT EXISTS (SELECT 1 FROM riwayat_aktivitas WHERE pengguna_id = pengguna.id)");
 }
 bersihkan();
 register_shutdown_function('bersihkan');
@@ -140,6 +140,7 @@ function cek(string $nama, bool $hasil, string $info = ''): void
 
 function minta(string $sid, ?int $user, string $halaman, array $get = [], ?array $post = null, $csrf = true): array
 {
+    $post = form_jadwal($post);
     $perintah = [PHP_BINARY, __FILE__, '--permintaan'];
     $proses = proc_open($perintah, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipa, AKAR_UJI, getenv());
     fwrite($pipa[0], json_encode(['sid' => $sid, 'user_id' => $user, 'halaman' => $halaman, 'get' => $get, 'post' => $post, 'csrf' => $csrf]));
@@ -289,7 +290,7 @@ $harap_terbuka = (int) satu("SELECT COUNT(*) FROM proyek p JOIN persiapan_proyek
 cek('D02c Persiapan belum dikonfirmasi = proyek aktif dalam 14 hari tanpa konfirmasi dan belum ada barang keluar', kpi($hp, 'data-kpi-persiapan-terbuka') === $harap_terbuka,
     kpi($hp, 'data-kpi-persiapan-terbuka') . ' vs ' . $harap_terbuka);
 $hs = minta('pi', PI, 'pages/serah-terima.php');
-$siap_serah = preg_match('/Siap keluar<\/p><p class="kpi-angka">(\d+)</', $hs['html'], $m) ? (int) $m[1] : -1;
+$siap_serah = preg_match('/Siap keluar<\/p>\s*<p class="kpi-angka">(\d+)</', $hs['html'], $m) ? (int) $m[1] : -1;
 cek('D02d Siap diserahkan = KPI "Siap keluar" di halaman Serah Terima (definisi sama)', kpi($hp, 'data-kpi-siap-keluar') === $siap_serah, kpi($hp, 'data-kpi-siap-keluar') . ' vs ' . $siap_serah);
 $unit_rusak = kolom("SELECT kode_unit FROM perlengkapan WHERE status_aktif = 'Aktif' AND kondisi <> 'Baik'");
 cek('D02e daftar unit perlu ditindak = semua unit aktif berkondisi Maintenance/Rusak', !array_filter($unit_rusak, fn ($u) => !str_contains($hp['html'], '<span class="daftar-judul">' . $u . ' · ')),
@@ -307,7 +308,7 @@ cek('D03b proyek orang lain tidak tampil', !array_intersect($tampil, $bukan), js
 cek('D03c tidak ada informasi global inventaris/insiden/pengguna di dashboard User', bersih($hu) && !preg_match('/Insiden terbuka|Perlu tindakan|Kondisi aset|Barang belum kembali|Manajemen Pengguna/', $hu['html']));
 $aktif_rizky = (int) satu("SELECT COUNT(*) FROM proyek WHERE kode = ANY (CAST(:k AS text[])) AND status NOT IN ('Selesai', 'Dibatalkan') AND selesai::date >= :h",
     ['k' => '{' . implode(',', $milik) . '}', 'h' => HARI]);
-cek('D03d jumlah "Jadwal saya" = proyek aktif Rizky yang belum lewat', (bool) preg_match('/<h2>Jadwal saya<\/h2><p>' . $aktif_rizky . ' proyek aktif<\/p>/', $hu['html']), (string) $aktif_rizky);
+cek('D03d jumlah "Jadwal saya" = proyek aktif Rizky yang belum lewat', (bool) preg_match('/<h2>Jadwal saya<\/h2>\s*<p>' . $aktif_rizky . ' proyek aktif<\/p>/', $hu['html']), (string) $aktif_rizky);
 
 echo "\n== D05 Tautan tindakan\n";
 $masalah_tautan = [];
@@ -337,7 +338,7 @@ $id_kosong = (int) satu("SELECT id FROM pengguna WHERE username = 'ujidb.kosong'
 $hk = minta('kosong', $id_kosong, 'pages/dashboard-user.php');
 cek('D06a User tanpa proyek: status kosong "Belum ada jadwal" dan "Tidak ada barang pribadi", tanpa galat', bersih($hk) && str_contains($hk['html'], 'Belum ada jadwal')
     && str_contains($hk['html'], 'Tidak ada barang pribadi') && !preg_match('/PRJ-\d{3,}/', strip_tags($hk['html'])));
-jalankan("DELETE FROM pengguna WHERE id = :id", ['id' => $id_kosong]);
+jalankan_admin_uji("DELETE FROM pengguna WHERE id = :id", ['id' => $id_kosong]);
 
 echo "\n== D07 Perubahan data tercermin setelah refresh (browser lain)\n";
 // Unit Baik yang tidak sedang keluar; kondisinya dipulihkan saat pembersihan.
@@ -380,7 +381,7 @@ $hr = minta('sa', SA, 'pages/riwayat.php');
 $total_log = (int) satu('SELECT COUNT(*) FROM riwayat_aktivitas');
 cek('D10a Riwayat tanpa grafik Barang keluar vs kembali; daftar aktivitas langsung setelah saringan', bersih($hr)
     && !preg_match('/Barang keluar vs kembali|class="grafik|data-tren-serah/', $hr['html'])
-    && (bool) preg_match('/<\/form>\s*<section class="kartu">\s*<div class="kartu-kepala">\s*<div><h2>' . $total_log . ' aktivitas<\/h2>/', $hr['html']), (string) $total_log);
+    && (bool) preg_match('/<\/form>\s*<section class="kartu">\s*<div class="kartu-kepala">\s*<div>\s*<h2>' . $total_log . ' aktivitas<\/h2>/', $hr['html']), (string) $total_log);
 // Log Persiapan ditampilkan dengan teks olahan, jadi urutan diperiksa pada log lain: terbaru harus di atas yang terlama.
 $baru = kolom("SELECT keterangan FROM riwayat_aktivitas WHERE aksi <> 'Persiapan' ORDER BY waktu DESC, id DESC LIMIT 1")[0];
 $lama = kolom("SELECT keterangan FROM riwayat_aktivitas WHERE aksi <> 'Persiapan' ORDER BY waktu, id LIMIT 1")[0];

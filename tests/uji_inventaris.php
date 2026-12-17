@@ -16,6 +16,8 @@ if (PHP_SAPI !== 'cli') {
 
 define('AKAR_UJI', dirname(__DIR__));
 define('FOLDER_SESI', sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'photoops_uji_sesi');
+require __DIR__ . '/tanggal_uji.php';
+require __DIR__ . '/bantu_sidik_uji.php'; // FIX-10 F-05: sidik kata sandi untuk session uji
 
 // ---------------------------------------------------------------------------------------------
 // Mode anak: menjalankan satu request halaman, lalu mencetak hasilnya sebagai JSON.
@@ -32,6 +34,7 @@ if (($argv[1] ?? '') === '--permintaan') {
         unset($_SESSION['user_id']);
     } else {
         $_SESSION['user_id'] = $r['user_id'];
+        $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
     }
     if (empty($_SESSION['csrf'])) {
         $_SESSION['csrf'] = bin2hex(random_bytes(16));
@@ -113,6 +116,7 @@ if (($argv[1] ?? '') === '--fungsi') {
     $jenis = $argv[2];
     if ($jenis === 'tambah_banyak') {
         $_SESSION['user_id'] = 2;
+        $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
         $kode = [];
         for ($i = 0; $i < (int) $argv[3]; $i++) {
             $kode[] = tambah_unit(5, ['nama' => 'SD Card Uji Bersamaan', 'merek' => 'SanDisk', 'kondisi' => 'Baik', 'status_aktif' => 'Aktif', 'catatan' => '']);
@@ -121,6 +125,7 @@ if (($argv[1] ?? '') === '--fungsi') {
     } elseif ($jenis === 'rollback_tambah' || $jenis === 'rollback_ubah') {
         // pengguna_id 99999 tidak ada: INSERT riwayat_aktivitas melanggar FOREIGN KEY -> transaksi harus ROLLBACK.
         $_SESSION['user_id'] = 99999;
+        $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
         try {
             if ($jenis === 'rollback_tambah') {
                 tambah_unit(1, ['nama' => 'Kamera Rollback', 'merek' => 'Uji', 'kondisi' => 'Baik', 'status_aktif' => 'Aktif', 'catatan' => '']);
@@ -141,6 +146,7 @@ if (($argv[1] ?? '') === '--fungsi') {
         // Sejak Sprint 4A serah terima ada di PostgreSQL dan pengembalian selalu lewat catat_pengembalian() (transaksi +
         // pemulihan session), jadi kedua varian memakai jalur itu.
         $_SESSION['user_id'] = 2;
+        $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
         $trx_awal = count(semua_transaksi());
         $insiden_awal = count(semua_insiden());
         $proyek = cari_proyek(7);
@@ -270,7 +276,7 @@ echo "Database uji: {$k['dbname']}\n\n== A. Inventaris Studio\n";
 // A1 daftar unit dari PostgreSQL
 $h = minta('browserA', PI, $P);
 cek('A01 halaman Perlengkapan tampil tanpa galat (Petugas)', bersih($h) && str_contains($h['html'], 'CAM-001') && str_contains($h['html'], 'MEM-004'));
-cek('A02 KPI total unit dan kategori dibaca dari PostgreSQL', (bool) preg_match('/Total unit<\/p><p class="kpi-angka">23<\/p><p class="kpi-ket">5 kategori/', $h['html']));
+cek('A02 KPI total unit dan kategori dibaca dari PostgreSQL', (bool) preg_match('/Total unit<\/p>\s*<p class="kpi-angka">23<\/p>\s*<p class="kpi-ket">5 kategori/', $h['html']));
 $sebelum_riwayat = (int) satu("SELECT COUNT(*) FROM riwayat_aktivitas WHERE aksi = 'Perlengkapan'");
 
 // A2 tambah unit
@@ -424,26 +430,31 @@ foreach (['pages/serah-terima.php', 'pages/riwayat.php', 'pages/pengguna.php', '
 }
 
 // Kebutuhan & Alokasi: dialog alokasi hanya muncul untuk kebutuhan yang belum terpenuhi. Di data contoh semua kebutuhan
-// Kamera/Aksesori sudah penuh, jadi dibuat dua kebutuhan baru di PRJ-023 (Draf) lewat modul Session.
-minta('browserA', PI, 'pages/proyek-detail.php', ['id' => '5'], ['aksi' => 'simpan_kebutuhan', 'id' => '', 'nama' => 'Kamera cadangan', 'acuan' => '', 'kategori_id' => '1', 'jumlah' => '1']);
-minta('browserA', PI, 'pages/proyek-detail.php', ['id' => '5'], ['aksi' => 'simpan_kebutuhan', 'id' => '', 'nama' => 'Stand cadangan', 'acuan' => '', 'kategori_id' => '4', 'jumlah' => '1']);
+// Kamera/Aksesori sudah penuh, jadi dibuat dua kebutuhan baru di PRJ-023 (Draf) lewat modul Session. Tanpa model (Model bebas),
+// judul kebutuhannya = nama kategori (FIX-03), sehingga dialognya berjudul "Alokasi: Kamera" dan "Alokasi: Aksesori".
+minta('browserA', PI, 'pages/proyek-detail.php', ['id' => '5'], ['aksi' => 'simpan_kebutuhan', 'id' => '', 'acuan' => '', 'kategori_id' => '1', 'jumlah' => '1']);
+minta('browserA', PI, 'pages/proyek-detail.php', ['id' => '5'], ['aksi' => 'simpan_kebutuhan', 'id' => '', 'acuan' => '', 'kategori_id' => '4', 'jumlah' => '1']);
 $h = minta('browserA', PI, 'pages/proyek-detail.php', ['id' => '5', 'tab' => 'kebutuhan']);
 // Isi satu dialog alokasi (dari id dialog sampai </dialog>) berdasarkan nama kebutuhannya.
 $dialog = function (string $nama) use ($h): array {
     preg_match_all('/<dialog[^>]*id="dialog-alokasi-(\d+)".*?<\/dialog>/s', $h['html'], $m, PREG_SET_ORDER);
     foreach ($m as $d) {
-        if (str_contains($d[0], 'Alokasi: ' . $nama)) {
+        if (str_contains($d[0], '>Alokasi: ' . $nama . '</h2>')) {
             return ['id' => (int) $d[1], 'html' => $d[0]];
         }
     }
     return ['id' => 0, 'html' => ''];
 };
-$d_kamera = $dialog('Kamera cadangan');
-$d_stand = $dialog('Stand cadangan');
-cek('B05 unit baru CAM-006 (PostgreSQL) muncul dan bisa dipilih di alokasi kebutuhan Kamera',
-    (bool) preg_match('/<option value="' . $id_baru . '">\s*CAM-006 · Sony A7 IV Body — Tersedia/u', $d_kamera['html']), 'dialog #' . $d_kamera['id']);
-cek('B06 unit Rusak STD-001 tampil tetapi terkunci (disabled) di alokasi kebutuhan Aksesori',
-    (bool) preg_match('/<option value="14" disabled>\s*STD-001 · Light Stand 2\.8m — Kondisi Rusak/u', $d_stand['html']), 'dialog #' . $d_stand['id']);
+$d_kamera = $dialog('Kamera');
+$d_stand = $dialog('Aksesori');
+// FIX-05: dropdown unit hanya berisi unit yang bisa dialokasikan, berlabel "KODE · Nama" tanpa akhiran status. Unit yang
+// tidak memenuhi syarat (Rusak, Maintenance, Nonaktif, dialokasikan, dipinjam) tidak ditampilkan sama sekali — dulu tampil
+// dengan akhiran status dan atribut disabled.
+$pilihan_unit = fn (array $d) => preg_match('/id="dialog-alokasi-' . $d['id'] . '-unit".*?<\/select>/s', $d['html'], $m) ? $m[0] : '';
+cek('B05 unit baru CAM-006 (PostgreSQL) muncul dan bisa dipilih di alokasi kebutuhan Kamera (label tanpa akhiran status)',
+    (bool) preg_match('/<option value="' . $id_baru . '">CAM-006 · Sony A7 IV Body<\/option>/u', $pilihan_unit($d_kamera)), 'dialog #' . $d_kamera['id']);
+cek('B06 (FIX-05) unit Rusak STD-001 TIDAK ditampilkan di alokasi kebutuhan Aksesori dan tidak ada opsi unit yang disabled',
+    $pilihan_unit($d_stand) !== '' && !str_contains($pilihan_unit($d_stand), 'STD-001') && !str_contains($pilihan_unit($d_stand), 'disabled'), 'dialog #' . $d_stand['id']);
 cek('B07 unit Rental/Milik Kru tidak masuk tabel perlengkapan',
     (int) satu("SELECT COUNT(*) FROM perlengkapan WHERE nama IN ('Sony FX3', 'Tripod Manfrotto', 'Gimbal DJI RS3', 'SD Card 128GB ×2')") === 0);
 

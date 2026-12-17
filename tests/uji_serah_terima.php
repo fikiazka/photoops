@@ -15,6 +15,8 @@ if (PHP_SAPI !== 'cli') {
 
 define('AKAR_UJI', dirname(__DIR__));
 define('FOLDER_SESI', sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'photoops_uji4a_sesi');
+require __DIR__ . '/tanggal_uji.php';
+require __DIR__ . '/bantu_sidik_uji.php'; // FIX-10 F-05: sidik kata sandi untuk session uji
 
 // ---------------------------------------------------------------------------------------------
 // Mode anak: satu request halaman, hasilnya dicetak sebagai JSON.
@@ -31,6 +33,7 @@ if (($argv[1] ?? '') === '--permintaan') {
         unset($_SESSION['user_id']);
     } else {
         $_SESSION['user_id'] = $r['user_id'];
+        $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
     }
     if (empty($_SESSION['csrf'])) {
         $_SESSION['csrf'] = bin2hex(random_bytes(16));
@@ -109,6 +112,7 @@ if (($argv[1] ?? '') === '--fungsi') {
     $pid = (int) ($argv[4] ?? 0);
     $aid = (int) ($argv[5] ?? 0);
     $_SESSION['user_id'] = 2;
+    $_SESSION['_sidik'] = sidik_uji($_SESSION['user_id']);
     $proyek = cari_proyek($pid);
     $a = cari_alokasi($aid);
     $kini = date('Y-m-d H:i', strtotime(sekarang()));
@@ -232,6 +236,7 @@ function proses_anak(array $arg): array
 
 function minta(string $sid, ?int $user, string $halaman, array $get = [], ?array $post = null, $csrf = true): array
 {
+    $post = form_jadwal($post);
     [$proses, $pipa] = proses_anak(['--permintaan']);
     fwrite($pipa[0], json_encode(['sid' => $sid, 'user_id' => $user, 'halaman' => $halaman, 'get' => $get, 'post' => $post, 'csrf' => $csrf]));
     fclose($pipa[0]);
@@ -327,8 +332,11 @@ function alokasi_uji(int $pid, string $nama, int $kategori, array $isi): int
 {
     global $D;
     $jumlah = $isi['sumber'] === 'Studio' ? 1 : (int) $isi['jumlah'];
-    minta('admin', SA, $D, ['id' => (string) $pid], ['aksi' => 'simpan_kebutuhan', 'id' => '', 'nama' => $nama, 'acuan' => '', 'kategori_id' => (string) $kategori, 'jumlah' => (string) $jumlah]);
-    $kid = (int) satu('SELECT id FROM kebutuhan_proyek WHERE proyek_id = :p AND nama = :n', ['p' => $pid, 'n' => $nama]);
+    minta('admin', SA, $D, ['id' => (string) $pid], ['aksi' => 'simpan_kebutuhan', 'id' => '', 'acuan' => '', 'kategori_id' => (string) $kategori, 'jumlah' => (string) $jumlah]);
+    // Nama kebutuhan diisi server (FIX-03: model atau kategori). Kebutuhan terbaru diberi label nama uji, seperti data lama
+    // yang namanya ditulis manual, agar pemeriksaan berikutnya bisa mencarinya.
+    $kid = (int) satu('SELECT id FROM kebutuhan_proyek WHERE proyek_id = :p ORDER BY id DESC LIMIT 1', ['p' => $pid]);
+    jalankan('UPDATE kebutuhan_proyek SET nama = :n WHERE id = :k', ['n' => $nama, 'k' => $kid]);
     minta('admin', SA, $D, ['id' => (string) $pid], $isi + ['aksi' => 'tambah_alokasi', 'kebutuhan_id' => (string) $kid, 'perlengkapan_id' => '', 'nama_barang' => '',
         'vendor' => '', 'pemilik_id' => '', 'jumlah' => '1', 'status' => 'Dikonfirmasi', 'catatan' => '']);
     return (int) satu('SELECT id FROM alokasi_barang WHERE kebutuhan_id = :k', ['k' => $kid]);
@@ -371,6 +379,7 @@ $unit = semua("SELECT u.id, u.kode_unit, u.kategori_id, u.kondisi FROM perlengka
                WHERE u.status_aktif = 'Aktif' AND u.kondisi = 'Baik'
                  AND NOT EXISTS (SELECT 1 FROM alokasi_barang a JOIN v_saldo_alokasi v ON v.alokasi_id = a.id WHERE a.perlengkapan_id = u.id AND v.sisa > 0)
                  AND NOT EXISTS (SELECT 1 FROM alokasi_barang a WHERE a.perlengkapan_id = u.id AND a.status <> 'Dibatalkan' AND a.tgl_selesai >= '2027-03-01')
+                 AND " . SYARAT_UNIT_BEBAS_UJI . "
                ORDER BY u.id LIMIT 6");
 if (count($unit) < 6) {
     echo "[BERHENTI] Database uji tidak punya 6 unit Studio aktif berkondisi Baik yang bebas.\n";
@@ -504,10 +513,12 @@ $st = [$x['status'] ?? '?', $y['status'] ?? '?'];
 sort($st);
 cek('S09a dua request keluar bersamaan untuk alokasi yang sama -> satu tercatat, satu ditolak', $st === ['ditolak', 'ok'] && jumlah_keluar_detail($a3) === 1, json_encode([$x, $y], JSON_UNESCAPED_UNICODE));
 // S09b: unit yang sama di dua proyek (jadwal tidak bentrok) dikeluarkan bersamaan.
+// FIX-05: aplikasi kini menolak alokasi kedua (reservasi eksklusif), jadi pesanan Lima disimulasikan sebagai data lama.
+// Pengaman checkout (unit masih keluar di proyek lain, dicek setelah kunci baris unit) tetap harus berlaku untuk data lama.
 $p4 = buat_proyek_uji('UJI4A Empat', '2027-04-05');
 $p5 = buat_proyek_uji('UJI4A Lima', '2027-04-15');
 $a4 = alokasi_uji($p4, 'UJI4A Unit Empat', (int) $U3['kategori_id'], ['sumber' => 'Studio', 'perlengkapan_id' => (string) $U3['id']]);
-$a5 = alokasi_uji($p5, 'UJI4A Unit Lima', (int) $U3['kategori_id'], ['sumber' => 'Studio', 'perlengkapan_id' => (string) $U3['id']]);
+$a5 = alokasi_lama_uji($p5, 'UJI4A Unit Lima', (int) $U3['id']);
 uji_konfirmasi_persiapan('admin', $p4, [$a4]);
 uji_konfirmasi_persiapan('admin', $p5, [$a5]);
 [$x, $y] = paralel(['--fungsi', 'keluar', 'pA' . mt_rand(), (string) $p4, (string) $a4], ['--fungsi', 'keluar', 'pB' . mt_rand(), (string) $p5, (string) $a5]);

@@ -16,9 +16,10 @@ defined('ROOT') || exit;
     <div class="bidang">
         <label for="unit-kondisi">Kondisi</label>
         <select id="unit-kondisi" name="kondisi" data-bawaan="Baik" <?= attr_galat('kondisi') ?>>
-            <?= opsi(array_combine(daftar_kondisi(), daftar_kondisi()), lama('kondisi', 'Baik')) ?>
+            <?= opsi(array_combine(daftar_kondisi(), daftar_kondisi()) + ['Hilang' => 'Hilang (hanya lewat laporan kehilangan)'], lama('kondisi', 'Baik')) ?>
         </select>
         <?= pesan_galat('kondisi') ?>
+        <p class="petunjuk">Hilang dicatat lewat "Catat kehilangan" di Serah Terima dan hanya berubah lewat "Barang ditemukan".</p>
     </div>
 </div>
 <div class="baris-bidang">
@@ -36,7 +37,7 @@ defined('ROOT') || exit;
 <datalist id="daftar-model-unit">
     <?php foreach (array_keys(stok_model()) as $model): ?>
         <option value="<?= e($model) ?>">
-        <?php endforeach; ?>
+    <?php endforeach; ?>
 </datalist>
 <div class="bidang">
     <label for="unit-aktif">Status unit</label>
